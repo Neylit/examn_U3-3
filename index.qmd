@@ -1,0 +1,271 @@
+---
+title: "¿Qué modelo YOLO mide mejor la tusa del maíz?"
+subtitle: "Comparación de 120 modelos de visión artificial frente a medidas con vernier"
+author: "Neylit Jhojani Yrigoin Cubas"
+date: today
+date-format: "DD/MM/YYYY"
+jupyter: python3
+execute:
+  warning: false
+  echo: true
+editor_options: 
+  chunk_output_type: console
+---
+
+## Introducción
+
+En el cultivo de maíz, el tamaño de la tusa (*husk*, la hoja que cubre la mazorca) se mide a mano con un vernier. Un equipo de investigación entrenó **120 modelos YOLO** (2 versiones × 5 tamaños × 3 repeticiones × 4 épocas) para medirla desde una fotografía. Para validarlos se fotografiaron **30 tusas (T101–T130)** que también se midieron con vernier. En esta página se comprueba con datos cuál es el mejor modelo predictivo del largo y del ancho de la tusa.
+
+```{python}
+#| label: setup
+import glob, os
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+from scipy import stats
+
+sns.set_theme(style="whitegrid", context="notebook")
+pd.options.display.float_format = "{:.3f}".format
+RUTA_DATOS = "datos"          # ruta relativa: el repositorio trae la carpeta datos/
+```
+
+## 1. Lectura y preparación de datos
+
+Los 30 archivos de `datos/predicciones/` se leen con una función dentro de un bucle (comprensión de lista) y se unen en una sola tabla.
+
+```{python}
+#| label: lectura
+def leer_predicciones(carpeta):
+    """Lee todos los Excel de una carpeta y los une en una sola tabla."""
+    archivos = sorted(glob.glob(os.path.join(carpeta, "*.xlsx")))
+    tablas = [pd.read_excel(a) for a in archivos]
+    return pd.concat(tablas, ignore_index=True), len(archivos)
+
+pred_todo, n_archivos = leer_predicciones(os.path.join(RUTA_DATOS, "predicciones"))
+print(f"Archivos leídos: {n_archivos} | filas totales: {len(pred_todo)}")
+print(pred_todo["Objeto"].value_counts().to_string())
+```
+
+Ahora se conserva solo `Objeto == "husk"`, se quita `.jpg` del nombre de la imagen y se separa el nombre del modelo (`train_maiz_<versión>-<tamaño>-<repetición>-_<épocas>`) en cuatro columnas.
+
+```{python}
+#| label: limpieza
+pred = pred_todo[pred_todo["Objeto"] == "husk"].copy()
+pred["img"] = pred["Imagen"].str.replace(".jpg", "", regex=False)
+
+patron = r"^train_maiz_(v\d+)-([nsmlx])-(\d)-_(\d+)$"
+pred[["version", "tamano", "repeticion", "epocas"]] = pred["Modelo"].str.extract(patron)
+pred["epocas"] = pred["epocas"].astype(int)
+pred["repeticion"] = pred["repeticion"].astype(int)
+assert pred["version"].notna().all(), "hay nombres de modelo que no siguen el formato"
+
+pred = pred.rename(columns={"Alto (cm)": "largo_pred", "Ancho (cm)": "ancho_pred"})
+pred = pred[["img", "Modelo", "version", "tamano", "repeticion", "epocas", "largo_pred", "ancho_pred"]]
+print(pred.shape, "| modelos:", pred["Modelo"].nunique(), "| fotos:", pred["img"].nunique())
+```
+
+Las medidas reales están en **mm** y las predicciones en **cm**: se convierten a cm (÷ 10) y se unen por el código de la tusa.
+
+```{python}
+#| label: union
+real = pd.read_csv(os.path.join(RUTA_DATOS, "medidas_reales.csv"))
+real["largo_real"] = real["largo"] / 10      # mm -> cm
+real["ancho_real"] = real["ancho"] / 10      # mm -> cm
+real = real[["img", "largo_real", "ancho_real"]]
+
+datos = pred.merge(real, on="img", how="inner")
+assert len(datos) == len(pred), "alguna predicción no encontró su medida real"
+datos.head()
+```
+
+Como no todos los modelos detectan la tusa en todas las fotos, algunos modelos tienen menos de 30 filas:
+
+```{python}
+#| label: deteccion
+det = datos.groupby("Modelo").size()
+print(f"Modelos con las 30 tusas: {(det == 30).sum()} de {det.size} | mínimo detectado: {det.min()}")
+```
+
+## 2. Comparación de los 120 modelos
+
+Se define **una sola función** que calcula las métricas de un modelo para una variable (R² de la regresión predicción ~ real, RMSE y sesgo), y se aplica a todos los modelos con `groupby`.
+
+- **n**: tusas detectadas (de 30). **R²**: ajuste de la predicción a la medida real. **RMSE (cm)**: error típico. **Sesgo (cm)** = promedio(predicción − real): positivo sobreestima, negativo subestima.
+
+```{python}
+#| label: metricas
+def metricas_variable(g, var):
+    real_, pred_ = g[f"{var}_real"], g[f"{var}_pred"]
+    error = pred_ - real_
+    reg = stats.linregress(real_, pred_)
+    return pd.Series({
+        f"r2_{var}":    reg.rvalue ** 2,
+        f"rmse_{var}":  np.sqrt((error ** 2).mean()),
+        f"sesgo_{var}": error.mean(),
+    })
+
+def metricas_modelo(g):
+    out = pd.Series({"n": len(g)})
+    for var in ["ancho", "largo"]:
+        out = pd.concat([out, metricas_variable(g, var)])
+    return out
+
+metricas = datos.groupby("Modelo").apply(metricas_modelo, include_groups=False).reset_index()
+info = datos[["Modelo", "version", "tamano", "repeticion", "epocas"]].drop_duplicates()
+metricas = info.merge(metricas, on="Modelo")
+metricas["n"] = metricas["n"].astype(int)
+
+# error relativo promedio (RMSE / media real), para sumar ancho y largo sin que domine el largo
+media_real = real[["ancho_real", "largo_real"]].mean()
+metricas["rmse_rel_%"] = 100 * (metricas["rmse_ancho"] / media_real["ancho_real"] +
+                                metricas["rmse_largo"] / media_real["largo_real"]) / 2
+metricas["r2_medio"] = (metricas["r2_ancho"] + metricas["r2_largo"]) / 2
+
+os.makedirs("descargas", exist_ok=True)
+metricas.sort_values("rmse_rel_%").to_csv("descargas/metricas_120_modelos.csv", index=False)
+print(metricas.shape)
+```
+
+Tabla con los 10 modelos de menor error relativo medio (ancho y largo). La [tabla completa de los 120 modelos se puede descargar en CSV](descargas/metricas_120_modelos.csv).
+
+```{python}
+#| label: tabla-top10
+cols = ["Modelo", "n", "r2_ancho", "rmse_ancho", "sesgo_ancho",
+        "r2_largo", "rmse_largo", "sesgo_largo", "rmse_rel_%"]
+metricas.sort_values("rmse_rel_%")[cols].head(10).reset_index(drop=True)
+```
+
+### Gráficos comparativos
+
+Cada gráfico muestra una métrica según el tamaño de la red y las épocas, separado por versión de YOLO (las líneas promedian las 3 repeticiones).
+
+```{python}
+#| label: fig-comparativo
+#| fig-cap: "RMSE y R² por tamaño de red y épocas, separados por versión de YOLO y variable."
+orden_tam = ["n", "s", "m", "l", "x"]
+fig, ejes = plt.subplots(4, 2, figsize=(11, 15), sharex=True)
+fila = 0
+for metrica, nombre in [("rmse", "RMSE (cm)"), ("r2", "R²")]:
+    for var in ["ancho", "largo"]:
+        for j, ver in enumerate(["v8", "v11"]):
+            ax = ejes[fila, j]
+            sub = metricas[metricas["version"] == ver]
+            sns.lineplot(data=sub, x="tamano", y=f"{metrica}_{var}", hue="epocas",
+                         palette="viridis", marker="o", errorbar=None, ax=ax)
+            ax.set_title(f"{nombre} del {var} – YOLO {ver}")
+            ax.set_xlabel("Tamaño de la red")
+            ax.set_ylabel(nombre)
+            ax.set_xticks(range(5)); ax.set_xticklabels(orden_tam)
+            if not (fila == 0 and j == 1):
+                ax.get_legend().remove() if ax.get_legend() else None
+        fila += 1
+ejes[0, 1].legend(title="Épocas", loc="upper right")
+plt.tight_layout()
+plt.show()
+```
+
+```{python}
+#| label: fig-n
+#| fig-cap: "Tusas detectadas (de 30) por tamaño de red y épocas."
+fig, ejes = plt.subplots(1, 2, figsize=(11, 3.8), sharey=True)
+for ax, ver in zip(ejes, ["v8", "v11"]):
+    piv = (metricas[metricas["version"] == ver]
+           .groupby(["epocas", "tamano"])["n"].mean().unstack()[orden_tam])
+    sns.heatmap(piv, annot=True, fmt=".0f", cmap="YlGn", vmin=25, vmax=30, cbar=False, ax=ax)
+    ax.set_title(f"n (de 30) – YOLO {ver}"); ax.set_xlabel("Tamaño de la red"); ax.set_ylabel("Épocas")
+plt.tight_layout(); plt.show()
+```
+
+## 3. Selección del mejor modelo
+
+### Criterio de selección
+
+El criterio se define **antes** de mirar al ganador y se aplica en tres pasos:
+
+1. **Cobertura (filtro): n ≥ 29 de 30 tusas.** Un modelo que no detecta la tusa no sirve en esa foto; sus métricas, además, se calculan con menos casos y no son comparables. Se tolera perder 1 tusa (3 %), pero no más: un R² un poco mayor no compensa dejar sin medir 4 de 30 tusas (13 %).
+2. **Error (orden principal): menor error relativo medio** = promedio de RMSE/media real del ancho y RMSE/media real del largo. Se usa el RMSE porque está en cm y castiga los errores grandes, y se expresa en relación con la media real porque el largo (≈ 12,9 cm) tiene errores absolutos mayores que el ancho (≈ 3,4 cm) y, sin normalizar, el largo dominaría la suma.
+3. **Desempate: mayor R² medio**, y luego menor sesgo absoluto.
+
+El sesgo no se usa para ordenar porque es una desviación sistemática (casi constante) que se puede corregir con una calibración sencilla; aun así se informa y se comenta en la conclusión.
+
+```{python}
+#| label: seleccion
+N_MIN = 29
+candidatos = metricas[metricas["n"] >= N_MIN].copy()
+candidatos["sesgo_abs"] = candidatos[["sesgo_ancho", "sesgo_largo"]].abs().mean(axis=1)
+ranking = candidatos.sort_values(["rmse_rel_%", "r2_medio", "sesgo_abs"],
+                                 ascending=[True, False, True]).reset_index(drop=True)
+print(f"Modelos que pasan el filtro n >= {N_MIN}: {len(candidatos)} de {len(metricas)}")
+ranking[["Modelo", "n", "rmse_ancho", "rmse_largo", "rmse_rel_%", "r2_ancho", "r2_largo"]].head(8)
+```
+
+```{python}
+#| label: ganador
+ganador = ranking.iloc[0]["Modelo"]
+print("Modelo ganador:", ganador)
+# Las 3 repeticiones de un mismo modelo ¿son realmente distintas?
+cols_m = ["n", "r2_ancho", "rmse_ancho", "sesgo_ancho", "r2_largo", "rmse_largo", "sesgo_largo"]
+mismo = metricas[(metricas["version"] == ganador.split("-")[0].split("_")[-1]) &
+                 (metricas["tamano"] == ranking.iloc[0]["tamano"]) &
+                 (metricas["epocas"] == ranking.iloc[0]["epocas"])]
+mismo[["Modelo"] + cols_m].sort_values("Modelo")
+```
+
+Las tres repeticiones del modelo ganador tienen **exactamente las mismas métricas** (ver comentario final), por lo que el criterio no puede separarlas; se toma la repetición 1 como representante.
+
+```{python}
+#| label: fig-dispersion
+#| fig-cap: "Predicción vs. medida real del modelo ganador (línea punteada = ajuste perfecto 1:1)."
+dg = datos[datos["Modelo"] == ganador]
+fig, ejes = plt.subplots(1, 2, figsize=(11, 4.8))
+for ax, var, letra in zip(ejes, ["ancho", "largo"], ["(a)", "(b)"]):
+    x, y = dg[f"{var}_real"], dg[f"{var}_pred"]
+    reg = stats.linregress(x, y)
+    xs = np.linspace(x.min(), x.max(), 100)
+    ax.scatter(x, y, color="#2b7a4b", edgecolor="white", s=55, zorder=3)
+    ax.plot(xs, reg.intercept + reg.slope * xs, color="#c0392b", lw=2, label="Recta de regresión")
+    lim = [min(x.min(), y.min()), max(x.max(), y.max())]
+    ax.plot(lim, lim, "k--", lw=1, alpha=.6, label="Ajuste perfecto (1:1)")
+    signo = "+" if reg.intercept >= 0 else "−"
+    ax.text(0.04, 0.95, f"y = {reg.slope:.3f}x {signo} {abs(reg.intercept):.3f}\nR² = {reg.rvalue**2:.3f}",
+            transform=ax.transAxes, va="top", fontsize=11,
+            bbox=dict(boxstyle="round", fc="white", ec="gray"))
+    ax.set_xlabel(f"{var.capitalize()} real, vernier (cm)")
+    ax.set_ylabel(f"{var.capitalize()} predicho por YOLO (cm)")
+    ax.set_title(f"{letra} {var.capitalize()} – {ganador.replace('train_maiz_', '')}")
+    ax.legend(loc="lower right")
+plt.tight_layout(); plt.show()
+```
+
+## 4. Comparación con el modelo del artículo y conclusión
+
+```{python}
+#| label: comparacion
+articulo = "train_maiz_v11-m-1-_100"
+comp = (metricas[metricas["Modelo"].isin([ganador, articulo])]
+        .set_index("Modelo").loc[[ganador, articulo], cols_m + ["rmse_rel_%"]].T)
+comp.columns = [f"Ganador ({ganador.replace('train_maiz_', '')})", "Artículo (v11-m-1-100)"]
+comp["Diferencia (ganador − artículo)"] = comp.iloc[:, 0] - comp.iloc[:, 1]
+comp
+```
+
+### Conclusión
+
+**Modelo elegido: `v8-s-1-100`** (YOLO v8, tamaño *small*, 100 épocas). Pasa el filtro de cobertura con las **30 de 30 tusas** detectadas y obtiene el menor error relativo medio (≈ 7,0 %) entre los 96 modelos con n ≥ 29. Se eligió porque equilibra bien las dos variables: es el mejor modelo de todos los 120 para el **ancho** (RMSE = 0,279 cm; R² = 0,883) y, a la vez, tiene un R² del largo de 0,990, entre los más altos.
+
+**¿Es mejor que el del artículo (v11-m-1-100)?** Sí, en conjunto, pero con matices. En el **ancho** es claramente mejor: R² de 0,883 frente a 0,844 y RMSE de 0,279 cm frente a 0,317 cm. En el **largo** ambos son casi equivalentes: el R² es parecido (0,990 vs 0,987) y el modelo del artículo tiene un RMSE ligeramente menor (0,715 vs 0,745 cm), así que ahí no hay ventaja del ganador. Además, el modelo del artículo **solo detecta 26 de las 30 tusas** (el ganador detecta las 30), por lo que no pasaría el filtro de cobertura de este criterio.
+
+**¿Largo o ancho?** Los modelos predicen mucho mejor el **largo** (R² ≈ 0,99 en casi todos los modelos) que el **ancho** (R² entre 0,70 y 0,88). Esto es lógico: el ancho es una medida pequeña (≈ 3,4 cm), de modo que un error de pocos píxeles pesa mucho más en proporción. Aun así, el error en milímetros del ancho es menor que el del largo (≈ 3 mm frente a ≈ 7 mm) simplemente porque la medida es más pequeña; en error relativo, el largo también sale mejor (≈ 5,8 % frente a ≈ 8,2 % en el ganador).
+
+**¿Sobreestiman o subestiman?** Los 120 modelos **subestiman el largo** (sesgo entre −1,16 y −0,55 cm) y **sobreestiman el ancho** (sesgo entre +0,11 y +0,39 cm). En el modelo ganador el sesgo es −0,70 cm en el largo y +0,23 cm en el ancho. Como el sesgo casi explica todo el error del largo (quitándolo, el RMSE bajaría de 0,745 a ≈ 0,25 cm; en el ancho, de 0,279 a ≈ 0,16 cm), una calibración lineal sencilla con las medidas del vernier mejoraría mucho la medición. Es una posibilidad que sugieren los datos, no algo que se haya probado aquí.
+
+**Lo que más llamó la atención de los datos.**
+
+- **Las tres repeticiones de un mismo modelo son idénticas.** En las 40 combinaciones de versión × tamaño × épocas, las tres repeticiones dan exactamente las mismas métricas (mismo n, R², RMSE y sesgo). En consecuencia, las repeticiones no aportan información independiente y en realidad solo hay 40 modelos distintos, no 120. Una posible explicación es que se reutilizara la misma semilla o los mismos pesos al repetir el entrenamiento, pero con estos datos no se puede comprobar.
+- **Más épocas no siempre es mejor.** Con 150 épocas el RMSE del largo promedio fue el peor (0,82 cm frente a 0,69–0,72 cm con 20, 50 o 100). El caso extremo es `v8-s-*-150`, con R² del largo de solo 0,738 y RMSE de 1,83 cm, a pesar de detectar las 30 tusas: probablemente un sobreajuste del entrenamiento, aunque aquí solo se observa el resultado.
+- **El modelo más grande no es el mejor.** El tamaño *small* ganó en ancho, mientras que el *nano* tiene el menor RMSE promedio en el largo; las redes grandes (*l*, *x*) no mejoran de forma clara y detectan menos tusas en promedio.
+- **La detección importa:** solo 48 de los 120 modelos encuentran las 30 tusas, y el mínimo es 25.
+
+*Limitación:* se valida con solo 30 tusas de un mismo conjunto de fotos, así que las diferencias pequeñas entre los mejores modelos (por ejemplo 0,279 vs 0,306 cm) pueden no ser significativas.
+
