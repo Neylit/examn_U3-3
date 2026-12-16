@@ -1,0 +1,14 @@
+project:
+  type: website
+  output-dir: docs
+  resources:
+    - descargas/
+format:
+  html:
+    theme: cosmo
+    toc: true
+    toc-title: "Contenido"
+    code-fold: false
+    code-tools: true
+    embed-resources: false
+    lang: es
